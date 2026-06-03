@@ -1,0 +1,17 @@
+<!-- -*- mode: XML -*- -->
+<launch>
+  <!-- Launch lap analyser -->
+  <node pkg="lap_analyser" name="lap_analyser" exec="lap_analyser" output="screen" />
+  
+  <!-- Launch Spliner -->
+  <node pkg="acr_project" name="spliner" exec="spliner" output="screen"/>
+
+  <!-- Launch Modified Pure Pursuit -->
+  <node pkg="acr_project" name="controller" exec="vis_pp" output="screen"/>
+
+  <!-- Launch Modified Pure Pursuit -->
+  <node pkg="acr_project" name="obstacles_detection" exec="obstacles_detection" output="screen"/>
+        
+  <!-- Launch Modified Pure Pursuit -->
+  <node pkg="acr_project" name="obstacles_tracker" exec="obstacles_tracker" output="screen"/>
+</launch>

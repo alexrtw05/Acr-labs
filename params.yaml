@@ -1,0 +1,5 @@
+controller:
+  ros__parameters:
+    m_lookahead: 0.2
+    q_lookahead: 0.4
+    speed_modifier: 0.01

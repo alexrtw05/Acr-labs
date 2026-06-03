@@ -7,7 +7,7 @@ from tf2_geometry_msgs import PointStamped
 from std_msgs.msg import Bool
 from f110_msgs.msg import Obstacle, ObstacleArray, Wpnt, WpntArray
 from nav_msgs.msg import Odometry
-from scipy.interpolate import InterpolatedUnivariateSpline as Spline
+from scipy.interpolate import InterpolatedUnivariateSpline as Spline, CubicSpline, Akima1DInterpolator
 from visualization_msgs.msg import Marker, MarkerArray
 from frenet_conversion.frenet_converter import FrenetConverter
 from rclpy.node import Node
@@ -49,10 +49,12 @@ class ObstacleSpliner(Node):
         self.spline_bound_mindist = 0.2 # in meters [m]
 
         # Create subscriptions
-        self.create_subscription(PointStamped, '/clicked_point', self.obs_cb, 10)
-        self.create_subscription(Bool, '/erase_btn_click', self.erase_btn_cb, 10)
+        # self.create_subscription(PointStamped, '/clicked_point', self.obs_cb, 10)
+        #self.create_subscription(Bool, '/erase_btn_click', self.erase_btn_cb, 10)
+        
         self.create_subscription(Odometry, '/car_state/frenet/odom', self.state_cb, 10)
         self.create_subscription(WpntArray, '/global_waypoints', self.gb_cb, 10)
+        self.create_subscription(ObstacleArray, '/obstacles/obs', self._obstacle_cb, 10)
         
         # Create publishers
         self.mrks_pub = self.create_publisher(MarkerArray, "/planner/avoidance/markers", 10)
@@ -76,9 +78,6 @@ class ObstacleSpliner(Node):
         
     # Callback for obstacle topic
     def obs_cb(self, data: PointStamped):
-        # TODO 0:
-        # check out the structure of an Obstacle message
-        
         if self.waypoints is not None:
             x_cart = data.point.x
             y_cart = data.point.y
@@ -102,6 +101,17 @@ class ObstacleSpliner(Node):
         else:
             self.get_logger().info('[Spliner] No waypoints yet, waiting for /global_waypoints [WpntArray]')
             pass
+        
+    def _obstacle_cb(self, data:ObstacleArray):
+        car_width = 0.3  # in meters [m]
+        car_length = 0.5  # in meters [m]
+        for obstacle in data.obstacles:
+            obstacle.s_start -= car_length/2
+            obstacle.s_end += car_length/2
+            
+            obstacle.d_left -= car_width/2
+            obstacle.d_right += car_width/2
+        self.obstacles = data
         
     def state_cb(self, data: Odometry):
         self.frenet_state = data
@@ -172,7 +182,7 @@ class ObstacleSpliner(Node):
         - List[Obstacle]: List of obstacles that are both within a specific threshold of the raceline and 
                           within the lookahead distance in front of the car.
         """
-        # TODO 1:
+        # 1:
         # 1. Initialize the close_obs list.
         # 2. Loop through the obstacles in the obstacles.obstacles list.
         # 3. For each obstacle, determine if its distance from the raceline (`obs.d_center`) is within `self.obs_traj_tresh`.
@@ -181,8 +191,19 @@ class ObstacleSpliner(Node):
         # 5. If both conditions are met, append the obstacle to the close_obs list.
         # 6. Return the close_obs list.
 
-        close_obs = []
+        # Only use obstacles that are within a threshold of the raceline, else we don't care about them
+        obs_on_traj = [obs for obs in obstacles.obstacles if abs(obs.d_center) < self.obs_traj_tresh]
 
+        # Only use obstacles that within self.lookahead in front of the car
+        close_obs = []
+        for obs in obs_on_traj:
+            # Handle wraparound
+            dist_in_front = (obs.s_center - frenet_state.pose.pose.position.x) % self.gb_max_s
+            if dist_in_front < self.lookahead:
+                close_obs.append(obs)
+            else:
+                # Not within lookahead
+                pass
         return close_obs
     
     def _more_space(self, obstacle: Obstacle, gb_wpnts, gb_idx):
@@ -202,7 +223,7 @@ class ObstacleSpliner(Node):
         right_gap = abs(gb_wpnts[gb_idx].d_right + obstacle.d_right)
         min_space = self.evasion_dist + self.spline_bound_mindist
 
-        # TODO 3:
+        # 3:
         # 1. Check if both left_gap and right_gap are greater than min_space.
         # 2. If so, decide the best direction based on some criteria (shortest distance, safest, etc.).
         # 3. If only one gap is larger than min_space, decide the direction based on that gap.
@@ -210,11 +231,35 @@ class ObstacleSpliner(Node):
         # 5. Calculate the value of d_apex based on the chosen direction.
         # 6. Ensure the return value is consistent with the function's documentation.
 
-        #Dummy values
-        side = ...
-        d_apex = ...
+        if right_gap > min_space and left_gap < min_space:
+            # Compute apex distance to the right of the opponent
+            d_apex_right = obstacle.d_right - self.evasion_dist
+            # If we overtake to the right of the opponent BUT the apex is to the left of the raceline, then we set the apex to 0
+            if d_apex_right > 0:
+                d_apex_right = 0
+            return "right", d_apex_right
 
-        return side, d_apex
+        elif left_gap > min_space and right_gap < min_space:
+            # Compute apex distance to the left of the opponent
+            d_apex_left = obstacle.d_left + self.evasion_dist
+            # If we overtake to the left of the opponent BUT the apex is to the right of the raceline, then we set the apex to 0
+            if d_apex_left < 0:
+                d_apex_left = 0
+            return "left", d_apex_left
+        else:
+            candidate_d_apex_left = obstacle.d_left + self.evasion_dist
+            candidate_d_apex_right = obstacle.d_right - self.evasion_dist
+
+            if abs(candidate_d_apex_left) <= abs(candidate_d_apex_right):
+                # If we overtake to the left of the opponent BUT the apex is to the right of the raceline, then we set the apex to 0
+                if candidate_d_apex_left < 0:
+                    candidate_d_apex_left = 0
+                return "left", candidate_d_apex_left
+            else:
+                # If we overtake to the right of the opponent BUT the apex is to the left of the raceline, then we set the apex to 0
+                if candidate_d_apex_right > 0:
+                    candidate_d_apex_right = 0
+                return "right", candidate_d_apex_right
 
     def _do_spline(self, obstacles, gb_wpnts, frenet_state, wpnts):
         """
@@ -247,57 +292,102 @@ class ObstacleSpliner(Node):
 
         # If there are obstacles within the lookahead distance, then we need to generate an evasion trajectory considering the closest one
         if len(close_obs) > 0:
-            # TODO 2: Get the closest obstacle handling wraparound from the close_obs list
-            closest_obs = ...
+            # 2: Sort close_obs by distance from car handling wraparound
+            car_s = frenet_state.pose.pose.position.x
+            close_obs.sort(key=lambda obs: (obs.s_center - car_s) % self.gb_max_s)
 
-            # Get Apex for evasion that is further away from the trackbounds
-            s_apex = closest_obs.s_center
-            # Get the global index of the apex
-            gb_idx = int(s_apex / wpnt_dist) % self.gb_max_idx
-            # Choose the correct side and compute the distance to the apex based on left of right of the obstacle
-            more_space, d_apex = self._more_space(closest_obs, gb_wpnts, gb_idx)
-            print('[Spliner] OT to the {} of the obstacle'.format(more_space))
+            apex_points = []
+            for obs in close_obs:
+                # Unwrapped s_apex for strictly increasing s
+                dist = (obs.s_center - car_s) % self.gb_max_s
+                s_apex = car_s + dist
+                
+                # Get the global index of the apex
+                gb_idx = int(obs.s_center / wpnt_dist) % self.gb_max_idx
+                # Choose the correct side and compute the distance to the apex
+                more_space, d_apex = self._more_space(obs, gb_wpnts, gb_idx)
+                print('[Spliner] OT to the {} of the obstacle'.format(more_space))
 
-            # Publish the point around which we are splining
-            mrk = self.xy_to_point(x=gb_wpnts[gb_idx].x_m, y=gb_wpnts[gb_idx].y_m, opponent=False)
-            self.closest_obs_pub.publish(mrk)
+                # Publish the point around which we are splining
+                mrk = self.xy_to_point(x=gb_wpnts[gb_idx].x_m, y=gb_wpnts[gb_idx].y_m, opponent=False)
+                self.closest_obs_pub.publish(mrk)
+                
+                apex_points.append((s_apex, d_apex))
 
-            # Choose wpnts from global trajectory for splining with velocity
-            evasion_points = []
-            spline_params = [i for i in range(-6, 8, 2)]
-            for i, dst in enumerate(spline_params):
-                si = s_apex + dst
-                di = d_apex if dst == 0 else 0
-                evasion_points.append([si, di])
-            # Convert to nump
-            evasion_points = np.array(evasion_points)
+            # Sort apex points
+            apex_points.sort(key=lambda pt: pt[0])
+            
+            filtered_points = []
+            last_s = -float('inf')
+            
+            def add_point(s, d):
+                nonlocal last_s
+                if s <= last_s:
+                    s = last_s + 0.1 # Guarantee strictly increasing s values
+                filtered_points.append((s, d))
+                last_s = s
 
-            # TODO 4:
+            for i, (s_apex, d_apex) in enumerate(apex_points):
+                if i == 0:
+                    add_point(s_apex - 2.0, 0.0)
+                else:
+                    s_prev = apex_points[i-1][0]
+                    gap = s_apex - s_prev
+                    if gap > 4.0:
+                        # Enough space to safely return to 0 and back out
+                        add_point(s_prev + 2.0, 0.0)
+                        add_point(s_apex - 2.0, 0.0)
+                    elif gap > 2.0:
+                        # Only enough space for a single midpoint at 0
+                        add_point((s_prev + s_apex) / 2.0, 0.0)
+                    # If gap <= 2.0, do not force d=0 between the objects, let it go direct!
+                        
+                add_point(s_apex, d_apex)
+                
+                if i == len(apex_points) - 1:
+                    add_point(s_apex + 2.0, 0.0)
+
+            # Convert to numpy array
+            evasion_points = np.array(filtered_points)
+
+            # 4:
             # 1. Spatially spline the `d` dimension using `s` as the base:
-            #    a. Define the spline resolution to be 0.1 m.
-            #    b. Create the spatial spline using the evasion points.
-            #    c. Generate the s-values (`evasion_s`) using numpy's `arange` based on the evasion points and the spline resolution.
-            #    d. Calculate the corresponding d-values (`evasion_d`) by evaluating the spline at `evasion_s` values.
+            spline_resolution = 0.1
+            
+            # Add ghost points at the front and back to clamp the slope to 0
+            ghost_front = np.array([[evasion_points[0,0] - 2.0, 0.0], [evasion_points[0,0] - 1.0, 0.0]])
+            ghost_back = np.array([[evasion_points[-1,0] + 1.0, 0.0], [evasion_points[-1,0] + 2.0, 0.0]])
+            padded_points = np.vstack((ghost_front, evasion_points, ghost_back))
+            
+            # Akima1DInterpolator prevents severe overshoot while being continuous
+            spatial_spline = Akima1DInterpolator(x=padded_points[:, 0], y=padded_points[:, 1])
+            evasion_s = np.arange(evasion_points[0, 0], evasion_points[-1, 0], spline_resolution)
+            evasion_d = spatial_spline(evasion_s)
 
-            spline_resolution = ...
-            spatial_spline = Spline(...)  # Fill in the correct x and y values here.
-            evasion_s = ...  # Fill in the start, end, and step values here using np.arange
-            evasion_d = ...  # The d will be accessed via the spatial_spline object
 
-            # TODO 4:
+            # 4:
             # 2. Handle the wrapping of `s` values:
             #    a. Use the modulo operation to wrap `evasion_s` values around `self.gb_max_s`.
 
-            evasion_s = ...
+            evasion_s = evasion_s % self.gb_max_s
 
-            # TODO 4:
+            # 4:
             # 3. Convert Frenet coordinates to Cartesian coordinates:
             #    a. Utilize the `converter` to obtain the Cartesian coordinates (`xy_arr`) from Frenet coordinates `evasion_s` and `evasion_d`.
             #    b. Optionally, create markers and waypoints if required by your program.
 
-            xy_arr = ... # you can use the self.converter
-
-
+            xy_arr = self.converter.get_cartesian(evasion_s, evasion_d)
+            # Reject trajectories that violate track bounds
+            for i in range(evasion_s.shape[0]):
+                gb_wpnt_i = int((evasion_s[i] / wpnt_dist) % len(gb_wpnts))
+                bound_left = gb_wpnts[gb_wpnt_i].d_left
+                bound_right = -gb_wpnts[gb_wpnt_i].d_right
+                
+                # Check if lateral deviation is outside track boundaries
+                if evasion_d[i] > bound_left or evasion_d[i] < bound_right:
+                    print('[Spliner] Trajectory rejected: Exceeds track boundaries.')
+                    # Returning empty forces fallback to the center raceline
+                    return WpntArray(), MarkerArray()
             for i in range(evasion_s.shape[0]):
                 gb_wpnt_i = int((evasion_s[i] / wpnt_dist) % self.gb_max_idx)
                 # Get V from gb wpnts
@@ -372,4 +462,5 @@ def main():
 
 
 
-
+if __name__ == '__main__':
+    main()

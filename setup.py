@@ -2,7 +2,7 @@ import os
 from setuptools import find_packages, setup
 from glob import glob
 
-package_name = 'lab6'
+package_name = 'acr_project'
 
 setup(
     name=package_name,
@@ -12,20 +12,25 @@ setup(
         ('share/ament_index/resource_index/packages', ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
         (os.path.join('share', package_name, 'launch'), glob(os.path.join('launch', '*launch.[pxy][yma]*'))),
+        (os.path.join('share', package_name, 'config'), glob('config/*.yaml')),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
-    maintainer='nimholz',
-    maintainer_email='nimholz@ethz.ch',
-    description='Lab6 of the ACR P&S course',
+    maintainer='student',
+    maintainer_email='kuehnej@ethz.ch',
+    description='Group Project of the ACR P&S course',
     license='MIT License',
-    tests_require=['pytest'],
+    extras_require={
+        'test': [
+            'pytest',
+        ],
+    },
     entry_points={
         'console_scripts': [
-            'mod_pp = lab6.modified_pp:main',
-            'mod_pp_sol = lab6.modified_pp_solution:main',
-            'spliner = lab6.spliner:main',
-            'spliner_sol = lab6.spliner_solution:main',
+            'vis_pp = acr_project.visualization_pp:main',
+            'spliner = acr_project.spliner:main',
+            'obstacles_detection = acr_project.obstacle_detection:main',
+            'obstacles_tracker = acr_project.obstacle_tracker:main'
         ],
     },
 )
